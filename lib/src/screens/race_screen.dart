@@ -1,12 +1,88 @@
-import 'dart:async';
 import 'dart:math';
+import 'dart:ui' show PathMetric;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../app.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../widgets/common.dart';
+
+double zoomHorizontalDirection(Race race) => race.course.contains('左') ? -1 : 1;
+double zoomStartLineRatio(Race race) =>
+    zoomHorizontalDirection(race) > 0 ? .18 : .82;
+double zoomWaitingHorseRatio(Race race) =>
+    zoomHorizontalDirection(race) > 0 ? .12 : .88;
+
+({double start, double finish}) courseMarkerFractions(Race race) {
+  final profile = _CourseProfile.forRace(race);
+  final direction = profile.isLeftHanded ? -1.0 : 1.0;
+  return (
+    start: (profile.finishFraction - direction * profile.laps) % 1,
+    finish: profile.finishFraction,
+  );
+}
+
+({bool facesLeft, double tilt}) uprightHorsePose(double travelAngle) {
+  final horizontal = cos(travelAngle);
+  final vertical = sin(travelAngle);
+  final facesLeft = horizontal < 0;
+  final uprightTilt = atan2(
+    vertical * (facesLeft ? -1 : 1),
+    horizontal.abs(),
+  ).clamp(-.38, .38);
+  return (facesLeft: facesLeft, tilt: uprightTilt);
+}
+
+double broadcastHorseOffset(double gapFromLeader, double pathLength) =>
+    (gapFromLeader / .14) * pathLength * .34;
+
+double broadcastPathDistance({
+  required double leaderRatio,
+  required double gapFromLeader,
+  required double pathLength,
+  required bool isLeftHanded,
+}) {
+  final leaderDistance =
+      pathLength * (isLeftHanded ? 1 - leaderRatio : leaderRatio);
+  final followerOffset = broadcastHorseOffset(gapFromLeader, pathLength);
+  return leaderDistance + (isLeftHanded ? followerOffset : -followerOffset);
+}
+
+double broadcastTravelAngle(double pathAngle, bool isLeftHanded) =>
+    pathAngle + (isLeftHanded ? pi : 0);
+
+bool usesLegacyBroadcastProjection(bool aerial) => false;
+
+double raceViewScale(bool aerial) => aerial ? 1 : 2.3;
+
+double animatedRaceViewScale(bool aerial, double elapsed) {
+  if (aerial || elapsed <= 2.5) return 1;
+  final linear = ((elapsed - 2.5) / 4).clamp(0.0, 1.0);
+  final eased = linear * linear * (3 - 2 * linear);
+  return 1 + (raceViewScale(false) - 1) * eased;
+}
+
+double startingLaneOffset(int index, int runnerCount, double courseWidth) {
+  if (runnerCount <= 1) return 0;
+  final usableWidth = courseWidth * .82;
+  return -usableWidth / 2 + usableWidth * index / (runnerCount - 1);
+}
+
+Offset verticalStartingPosition(
+  int index,
+  int runnerCount,
+  Offset centre,
+  double formationHeight,
+) => Offset(
+  centre.dx,
+  centre.dy + startingLaneOffset(index, runnerCount, formationHeight),
+);
+
+String circledHorseNumber(int number) => number >= 1 && number <= 20
+    ? String.fromCharCode(0x245F + number)
+    : '$number';
 
 class RaceScreen extends StatefulWidget {
   const RaceScreen({
@@ -34,9 +110,11 @@ class RaceScreen extends StatefulWidget {
   State<RaceScreen> createState() => _RaceScreenState();
 }
 
-class _RaceScreenState extends State<RaceScreen> {
+class _RaceScreenState extends State<RaceScreen>
+    with SingleTickerProviderStateMixin {
   late final RaceController controller;
-  Timer? timer;
+  late final Ticker frameTicker;
+  Duration previousFrame = Duration.zero;
 
   @override
   void initState() {
@@ -52,19 +130,24 @@ class _RaceScreenState extends State<RaceScreen> {
       horseConditions: Map.unmodifiable(widget.horseConditions),
     );
     controller.addListener(_refresh);
-    timer = Timer.periodic(
-      const Duration(milliseconds: 50),
-      (_) => controller.tick(.05),
-    );
+    frameTicker = createTicker(_onFrame)..start();
+  }
+
+  void _onFrame(Duration timestamp) {
+    final delta = (timestamp - previousFrame).inMicroseconds / 1000000;
+    previousFrame = timestamp;
+    if (delta <= 0) return;
+    controller.tick(delta.clamp(0.0, .05));
   }
 
   void _refresh() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
   }
 
   @override
   void dispose() {
-    timer?.cancel();
+    frameTicker.dispose();
     controller
       ..removeListener(_refresh)
       ..dispose();
@@ -86,6 +169,10 @@ class _RaceScreenState extends State<RaceScreen> {
                     padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
                     child: _topBar(),
                   ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                    child: _raceConditions(),
+                  ),
                   Expanded(
                     child: Stack(
                       children: [
@@ -101,13 +188,30 @@ class _RaceScreenState extends State<RaceScreen> {
                               race: widget.race,
                               runners: controller.runners,
                               predictionMarks: widget.predictionMarks,
+                              trackBias: widget.trackBias,
                               aerial: controller.aerialView,
                               elapsed: controller.elapsed,
                               leaderNumber: ranking.first.horse.number,
                             ),
                           ),
                         ),
+                        Positioned(
+                          top: 10,
+                          right: 10,
+                          child: _courseProgressMap(),
+                        ),
                         Positioned(left: 12, bottom: 12, child: _controls()),
+                        if (controller.hasStarted && !controller.isFinished)
+                          Positioned(
+                            bottom: MediaQuery.sizeOf(context).width < 600
+                                ? 76
+                                : 14,
+                            left: MediaQuery.sizeOf(context).width > 700
+                                ? 300
+                                : 18,
+                            right: 18,
+                            child: Center(child: _raceCommentary(ranking)),
+                          ),
                       ],
                     ),
                   ),
@@ -185,7 +289,7 @@ class _RaceScreenState extends State<RaceScreen> {
                                   : Icons.videocam,
                             ),
                             label: Text(
-                              '視点切替：${controller.aerialView ? '視点2' : '視点1'}',
+                              controller.aerialView ? 'ズーム視点に切替' : '全体視点に切替',
                             ),
                           ),
                           const SizedBox(height: 10),
@@ -244,6 +348,30 @@ class _RaceScreenState extends State<RaceScreen> {
                                 ),
                               ),
                               const SizedBox(height: 12),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 18,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  gradient: const LinearGradient(
+                                    colors: [
+                                      Color(0xFFB77900),
+                                      Color(0xFFFFD676),
+                                    ],
+                                  ),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: const Text(
+                                  'FINISH!',
+                                  style: TextStyle(
+                                    color: Color(0xFF241600),
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 2,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
                               Text(
                                 '${widget.race.displayName} レース結果',
                                 textAlign: TextAlign.center,
@@ -324,7 +452,7 @@ class _RaceScreenState extends State<RaceScreen> {
                                           Text(
                                             '${ranking.first.horse.jockey}　'
                                             '${_popularity(ranking.first.horse)}番人気　'
-                                            '単勝 ${ranking.first.horse.odds.toStringAsFixed(1)}倍',
+                                            '単勝 ${ranking.first.horse.oddsLabel}倍',
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
                                               color: Color(0xFFD8F1E4),
@@ -443,7 +571,7 @@ class _RaceScreenState extends State<RaceScreen> {
                                             Text(
                                               '${ranking[index].horse.jockey}　'
                                               '${_popularity(ranking[index].horse)}番人気　'
-                                              '単勝 ${ranking[index].horse.odds.toStringAsFixed(1)}倍',
+                                              '単勝 ${ranking[index].horse.oddsLabel}倍',
                                               overflow: TextOverflow.ellipsis,
                                               style: const TextStyle(
                                                 color: Color(0xFF506B5E),
@@ -483,75 +611,170 @@ class _RaceScreenState extends State<RaceScreen> {
     );
   }
 
-  Widget _topBar() => Row(
-    children: [
-      IconButton.filledTonal(
-        onPressed: () => Navigator.of(context).pop(),
-        icon: const Icon(Icons.arrow_back),
-      ),
-      const SizedBox(width: 10),
-      Expanded(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          decoration: BoxDecoration(
-            color: const Color(0xF20A1535),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: const Color(0xFF18CFEA)),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x5500C8FF),
-                blurRadius: 18,
-                offset: Offset(0, 6),
-              ),
-            ],
+  Widget _topBar() => LayoutBuilder(
+    builder: (context, constraints) {
+      final mobile = constraints.maxWidth < 600;
+      return Row(
+        children: [
+          IconButton.filledTonal(
+            onPressed: () => Navigator.of(context).pop(),
+            icon: const Icon(Icons.arrow_back),
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  widget.race.displayName,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w900,
+          const SizedBox(width: 8),
+          Expanded(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                color: const Color(0xF20A1535),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: const Color(0xFF18CFEA)),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x5500C8FF),
+                    blurRadius: 18,
+                    offset: Offset(0, 6),
                   ),
-                ),
+                ],
               ),
-              const Icon(
-                Icons.timer_outlined,
-                size: 17,
-                color: Color(0xFF55E8FF),
-              ),
-              const SizedBox(width: 5),
-              Text(
-                _formatRaceTime(controller.raceTimeSeconds),
-                style: const TextStyle(
-                  color: Color(0xFFD7F8FF),
-                  fontWeight: FontWeight.w900,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-              const SizedBox(width: 16),
-              Text(
-                '${controller.isFinished ? '確定　' : ''}'
-                '進行 ${controller.coveredMetres}m / ${controller.distanceMeters}m',
-                style: const TextStyle(
-                  color: Color(0xFFFFC857),
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              if (MediaQuery.sizeOf(context).width > 600) ...[
-                const SizedBox(width: 18),
-                Text(
-                  _phaseLabel(),
-                  style: const TextStyle(color: Color(0xFF9BBED0)),
-                ),
-              ],
-            ],
+              child: mobile
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                widget.race.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                            ),
+                            const Icon(
+                              Icons.timer_outlined,
+                              size: 15,
+                              color: Color(0xFF55E8FF),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              _formatRaceTime(controller.raceTimeSeconds),
+                              style: const TextStyle(
+                                color: Color(0xFFD7F8FF),
+                                fontSize: 12,
+                                fontWeight: FontWeight.w900,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${controller.isFinished ? '確定　' : ''}'
+                          '${controller.coveredMetres}m / ${controller.distanceMeters}m　残り${controller.remainingMetres}m',
+                          style: const TextStyle(
+                            color: Color(0xFFFFC857),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w900,
+                          ),
+                        ),
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            widget.race.displayName,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
+                        ),
+                        const Icon(
+                          Icons.timer_outlined,
+                          size: 17,
+                          color: Color(0xFF55E8FF),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          _formatRaceTime(controller.raceTimeSeconds),
+                          style: const TextStyle(
+                            color: Color(0xFFD7F8FF),
+                            fontWeight: FontWeight.w900,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        const SizedBox(width: 16),
+                        Text(
+                          '${controller.isFinished ? '確定　' : ''}'
+                          '進行 ${controller.coveredMetres}m / ${controller.distanceMeters}m',
+                          style: const TextStyle(
+                            color: Color(0xFFFFC857),
+                            fontWeight: FontWeight.w900,
+                          ),
+                        ),
+                        if (MediaQuery.sizeOf(context).width > 600) ...[
+                          const SizedBox(width: 18),
+                          Text(
+                            _phaseLabel(),
+                            style: const TextStyle(color: Color(0xFF9BBED0)),
+                          ),
+                        ],
+                      ],
+                    ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  Widget _raceConditions() => SizedBox(
+    width: double.infinity,
+    height: 34,
+    child: ListView(
+      scrollDirection: Axis.horizontal,
+      children: [
+        _conditionChip(Icons.grass, '馬場', widget.condition.label),
+        _conditionChip(Icons.speed, 'ペース', widget.pace.label),
+        _conditionChip(
+          Icons.swap_horiz_rounded,
+          'バイアス',
+          widget.trackBias.label,
+        ),
+        _conditionChip(Icons.flag_outlined, '着順', widget.simulationMode.label),
+        _conditionChip(Icons.casino_outlined, '展開', widget.randomness.label),
+      ],
+    ),
+  );
+
+  Widget _conditionChip(IconData icon, String label, String value) => Container(
+    margin: const EdgeInsets.only(right: 7),
+    padding: const EdgeInsets.symmetric(horizontal: 10),
+    decoration: BoxDecoration(
+      color: const Color(0xE60A1535),
+      borderRadius: BorderRadius.circular(999),
+      border: Border.all(color: const Color(0x8847DDF4)),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 14, color: const Color(0xFF67F5D5)),
+        const SizedBox(width: 5),
+        Text(
+          '$label $value',
+          style: const TextStyle(
+            color: Color(0xFFD7F8FF),
+            fontSize: 10,
+            fontWeight: FontWeight.w900,
           ),
         ),
-      ),
-    ],
+      ],
+    ),
   );
 
   String _phaseLabel() {
@@ -563,86 +786,199 @@ class _RaceScreenState extends State<RaceScreen> {
     return '序盤の攻防';
   }
 
-  Widget _controls() => Container(
-    padding: const EdgeInsets.all(8),
-    decoration: BoxDecoration(
-      color: const Color(0xF20A1535),
-      borderRadius: BorderRadius.circular(18),
-      border: Border.all(color: const Color(0xFF18CFEA)),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        IconButton.filled(
-          tooltip: controller.isRunning ? '一時停止' : '再生',
-          onPressed: controller.hasStarted ? controller.togglePlayback : null,
-          icon: Icon(controller.isRunning ? Icons.pause : Icons.play_arrow),
+  Widget _raceCommentary(List<RunnerProgress> ranking) {
+    final leader = ranking.first.horse;
+    final remaining = controller.remainingMetres;
+    final closer = ranking
+        .where(
+          (runner) =>
+              const {'差し', '追込'}.contains(runner.horse.style) &&
+              runner.progress < 1,
+        )
+        .firstOrNull;
+    final message = switch (remaining) {
+      > 1600 => '${leader.number}番 ${leader.name}が先手を取ります',
+      > 800 => '馬群は向正面へ　先頭は${leader.number}番 ${leader.name}',
+      > 400 =>
+        closer != null
+            ? '外から${closer.horse.number}番 ${closer.horse.name}が進出！'
+            : '${leader.number}番 ${leader.name}が先頭で第4コーナー！',
+      > 150 =>
+        closer != null && closer.horse.number != leader.number
+            ? '${leader.number}番が粘る！ ${closer.horse.number}番が猛追！'
+            : '${leader.number}番 ${leader.name}、先頭で残り${remaining}m！',
+      _ => 'ゴール目前！ ${leader.number}番 ${leader.name}が先頭！',
+    };
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 350),
+      child: Container(
+        key: ValueKey('${remaining ~/ 150}-$message'),
+        constraints: const BoxConstraints(maxWidth: 620),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            colors: [Color(0xE6101D3B), Color(0xE60B4760)],
+          ),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: const Color(0xFF55E8FF)),
+          boxShadow: const [
+            BoxShadow(color: Color(0x7700C8FF), blurRadius: 18),
+          ],
         ),
-        const SizedBox(width: 6),
-        TextButton.icon(
-          style: TextButton.styleFrom(
-            foregroundColor: const Color(0xFFD7F8FF),
-            padding: const EdgeInsets.symmetric(horizontal: 9),
-          ),
-          onPressed: controller.toggleView,
-          icon: Icon(
-            controller.aerialView ? Icons.map_outlined : Icons.videocam,
-            size: 20,
-          ),
-          label: Text(
-            controller.aerialView ? '視点2' : '視点1',
-            style: const TextStyle(fontWeight: FontWeight.w900),
-          ),
-        ),
-        const SizedBox(width: 2),
-        PopupMenuButton<double>(
-          tooltip: '再生倍率',
-          position: PopupMenuPosition.over,
-          offset: const Offset(0, -190),
-          initialValue: controller.playbackSpeed,
-          onSelected: controller.setPlaybackSpeed,
-          itemBuilder: (context) => [
-            for (final speed in const [.5, 1.0, 2.0, 4.0])
-              PopupMenuItem(
-                value: speed,
-                child: Row(
-                  children: [
-                    if (controller.playbackSpeed == speed)
-                      const Icon(Icons.check, size: 18)
-                    else
-                      const SizedBox(width: 18),
-                    const SizedBox(width: 8),
-                    Text(_speedLabel(speed)),
-                  ],
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.campaign_rounded, color: Color(0xFFFFD676)),
+            const SizedBox(width: 9),
+            Flexible(
+              child: Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w900,
                 ),
               ),
-          ],
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.speed, size: 20, color: Color(0xFF55E8FF)),
-                const SizedBox(width: 5),
-                Text(
-                  _speedLabel(controller.playbackSpeed),
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w900,
-                  ),
-                ),
-                const Icon(
-                  Icons.arrow_drop_down,
-                  size: 18,
-                  color: Color(0xFF8FEAFF),
-                ),
-              ],
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _courseProgressMap() {
+    final leaderProgress = controller.runners.fold<double>(
+      0,
+      (value, runner) => max(value, runner.progress),
+    );
+    final mobile = MediaQuery.sizeOf(context).width < 600;
+    return IgnorePointer(
+      child: Container(
+        width: mobile ? 132 : 190,
+        height: mobile ? 92 : 122,
+        padding: const EdgeInsets.fromLTRB(9, 7, 9, 5),
+        decoration: BoxDecoration(
+          color: const Color(0xE60A1535),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0x9938E8CB)),
+          boxShadow: const [
+            BoxShadow(color: Color(0x55000000), blurRadius: 12),
+          ],
+        ),
+        child: CustomPaint(
+          painter: CourseProgressPainter(
+            race: widget.race,
+            progress: leaderProgress,
           ),
         ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
+
+  Widget _controls() {
+    final mobile = MediaQuery.sizeOf(context).width < 600;
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: const Color(0xF20A1535),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF18CFEA)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton.filled(
+            tooltip: controller.isRunning ? '一時停止' : '再生',
+            onPressed: controller.hasStarted ? controller.togglePlayback : null,
+            icon: Icon(controller.isRunning ? Icons.pause : Icons.play_arrow),
+          ),
+          const SizedBox(width: 6),
+          TextButton.icon(
+            style: TextButton.styleFrom(
+              foregroundColor: const Color(0xFFD7F8FF),
+              padding: const EdgeInsets.symmetric(horizontal: 9),
+            ),
+            onPressed: controller.toggleView,
+            icon: Icon(
+              controller.aerialView ? Icons.map_outlined : Icons.videocam,
+              size: 20,
+            ),
+            label: Text(
+              mobile
+                  ? (controller.aerialView ? '全体' : 'ズーム')
+                  : (controller.aerialView ? '視点2 全体' : '視点1 ズーム'),
+              style: const TextStyle(fontWeight: FontWeight.w900),
+            ),
+          ),
+          if (!mobile && !controller.aerialView) ...[
+            const SizedBox(width: 2),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: const Color(0x3325E6C8),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: const Color(0xFF38E8CB)),
+              ),
+              child: const Text(
+                'AUTO',
+                style: TextStyle(
+                  color: Color(0xFF67F5D5),
+                  fontSize: 9,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(width: 2),
+          PopupMenuButton<double>(
+            tooltip: '再生倍率',
+            position: PopupMenuPosition.over,
+            offset: const Offset(0, -190),
+            initialValue: controller.playbackSpeed,
+            onSelected: controller.setPlaybackSpeed,
+            itemBuilder: (context) => [
+              for (final speed in const [.5, 1.0, 2.0, 4.0])
+                PopupMenuItem(
+                  value: speed,
+                  child: Row(
+                    children: [
+                      if (controller.playbackSpeed == speed)
+                        const Icon(Icons.check, size: 18)
+                      else
+                        const SizedBox(width: 18),
+                      const SizedBox(width: 8),
+                      Text(_speedLabel(speed)),
+                    ],
+                  ),
+                ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.speed, size: 20, color: Color(0xFF55E8FF)),
+                  const SizedBox(width: 5),
+                  Text(
+                    _speedLabel(controller.playbackSpeed),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                  const Icon(
+                    Icons.arrow_drop_down,
+                    size: 18,
+                    color: Color(0xFF8FEAFF),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   String _speedLabel(double speed) {
     final value = speed == speed.roundToDouble()
@@ -946,11 +1282,121 @@ class _RaceScreenState extends State<RaceScreen> {
   );
 }
 
+class CourseProgressPainter extends CustomPainter {
+  const CourseProgressPainter({required this.race, required this.progress});
+
+  final Race race;
+  final double progress;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final profile = _CourseProfile.forRace(race);
+    final labelHeight = 22.0;
+    final rect = Rect.fromLTWH(
+      7,
+      8,
+      size.width - 14,
+      max(24, size.height - labelHeight - 12),
+    );
+    final stadium = RRect.fromRectAndRadius(
+      rect,
+      Radius.circular(rect.height / 2),
+    );
+    canvas.drawRRect(
+      stadium,
+      Paint()
+        ..color = const Color(0xFF173E36)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 10,
+    );
+    canvas.drawRRect(
+      stadium,
+      Paint()
+        ..color = race.course.contains('芝')
+            ? const Color(0xFF9BC994)
+            : const Color(0xFFB89A6A)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 6,
+    );
+
+    final direction = profile.isLeftHanded ? -1.0 : 1.0;
+    final currentFraction =
+        (profile.finishFraction + direction * (progress - 1) * profile.laps) %
+        1;
+    final startFraction =
+        (profile.finishFraction - direction * profile.laps) % 1;
+    final start = _pointAt(startFraction, rect);
+    final finish = _pointAt(profile.finishFraction, rect);
+    final current = _pointAt(currentFraction, rect);
+
+    canvas
+      ..drawCircle(start, 3.5, Paint()..color = const Color(0xFF38E8CB))
+      ..drawCircle(finish, 3.5, Paint()..color = const Color(0xFFFF5C70))
+      ..drawCircle(
+        current,
+        7,
+        Paint()
+          ..color = const Color(0xFFFFD257)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5,
+      )
+      ..drawCircle(current, 3.2, Paint()..color = Colors.white);
+
+    final distance = profile.distanceMeters;
+    final covered = (distance * progress.clamp(0.0, 1.0)).round();
+    final textPainter = TextPainter(
+      text: TextSpan(
+        text: '$covered / ${distance}m',
+        style: const TextStyle(
+          color: Color(0xFFD7F8FF),
+          fontSize: 11,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    textPainter.paint(
+      canvas,
+      Offset(size.width - textPainter.width, size.height - 15),
+    );
+  }
+
+  Offset _pointAt(double fraction, Rect rect) {
+    final radius = rect.height / 2;
+    final leftCentre = Offset(rect.left + radius, rect.center.dy);
+    final rightCentre = Offset(rect.right - radius, rect.center.dy);
+    final straight = rightCentre.dx - leftCentre.dx;
+    final arc = pi * radius;
+    final perimeter = straight * 2 + arc * 2;
+    var distance = (fraction % 1) * perimeter;
+    if (distance < straight) {
+      return Offset(rightCentre.dx - distance, rect.bottom);
+    }
+    distance -= straight;
+    if (distance < arc) {
+      final angle = pi / 2 + distance / radius;
+      return leftCentre + Offset(cos(angle), sin(angle)) * radius;
+    }
+    distance -= arc;
+    if (distance < straight) {
+      return Offset(leftCentre.dx + distance, rect.top);
+    }
+    distance -= straight;
+    final angle = -pi / 2 + distance / radius;
+    return rightCentre + Offset(cos(angle), sin(angle)) * radius;
+  }
+
+  @override
+  bool shouldRepaint(covariant CourseProgressPainter oldDelegate) =>
+      oldDelegate.progress != progress || oldDelegate.race.id != race.id;
+}
+
 class RaceTrackPainter extends CustomPainter {
   const RaceTrackPainter({
     required this.race,
     required this.runners,
     required this.predictionMarks,
+    required this.trackBias,
     required this.aerial,
     required this.elapsed,
     required this.leaderNumber,
@@ -958,6 +1404,7 @@ class RaceTrackPainter extends CustomPainter {
   final Race race;
   final List<RunnerProgress> runners;
   final Map<int, PredictionMark> predictionMarks;
+  final TrackBias trackBias;
   final bool aerial;
   final double elapsed;
   final int leaderNumber;
@@ -966,15 +1413,18 @@ class RaceTrackPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.drawColor(const Color(0x22FFFFFF), BlendMode.srcOver);
     final profile = _CourseProfile.forRace(race);
+    if (usesLegacyBroadcastProjection(aerial)) {
+      _paintZoomView(canvas, size, profile);
+      return;
+    }
     final trackWidth = max(
       240.0,
       min(min(size.width * .94, size.width - 90), 1460.0),
     );
-    final trackHeight = min(
-      size.height * (aerial ? .70 : .58),
-      trackWidth * profile.heightRatio,
-    );
-    final centre = Offset(size.width / 2, size.height * .43);
+    final trackHeight = profile.isStraight
+        ? min(size.height * .38, 180.0)
+        : min(size.height * .62, trackWidth * profile.heightRatio);
+    final centre = Offset(size.width / 2, size.height * .52);
     final trackRect = Rect.fromCenter(
       center: centre,
       width: trackWidth,
@@ -984,48 +1434,60 @@ class RaceTrackPainter extends CustomPainter {
       0,
       (value, runner) => max(value, runner.progress),
     );
-    final remainingMetres =
-        profile.distanceMeters * (1 - leaderProgress).clamp(0, 1);
-    final homestretchProgress = ((400 - remainingMetres) / 400).clamp(0.0, 1.0);
-    final zoomFactor = aerial ? 1.0 : 1.38 + homestretchProgress * .37;
-    if (zoomFactor > 1) {
-      final focus = _stadiumPosition(
-        leaderProgress,
-        trackRect,
-        0,
-        profile,
-      ).point;
+    final zoomScale = animatedRaceViewScale(aerial, elapsed);
+    if (zoomScale > 1) {
+      final focus = _trackPosition(leaderProgress, trackRect, 0, profile).point;
       canvas
         ..save()
         ..clipRect(Offset.zero & size)
-        ..translate(centre.dx, centre.dy)
-        ..scale(zoomFactor)
+        ..translate(size.width / 2, size.height * .48)
+        ..scale(zoomScale)
         ..translate(-focus.dx, -focus.dy);
     }
+    final remainingMetres =
+        profile.distanceMeters * (1 - leaderProgress).clamp(0, 1);
     final cornerRadius = trackHeight / 2;
     final stadium = RRect.fromRectAndRadius(
       trackRect,
       Radius.circular(cornerRadius),
     );
 
-    canvas.drawRRect(
-      stadium,
-      Paint()
-        ..color = const Color(0xFF174B48)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 90,
+    final courseStrokeWidth = min(
+      150.0,
+      max(96.0, min(size.height * .27, trackHeight * .40)),
     );
-    canvas.drawRRect(
-      stadium,
-      Paint()
-        ..color = race.course.contains('芝')
-            ? const Color(0xFF9BC994)
-            : const Color(0xFFB89A6A)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 68,
-    );
+    if (profile.isStraight) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          trackRect.inflate(12),
+          const Radius.circular(24),
+        ),
+        Paint()..color = const Color(0xFF174B48),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(trackRect, const Radius.circular(16)),
+        Paint()..color = const Color(0xFF9BC994),
+      );
+    } else {
+      canvas.drawRRect(
+        stadium,
+        Paint()
+          ..color = const Color(0xFF174B48)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = courseStrokeWidth + 22,
+      );
+      canvas.drawRRect(
+        stadium,
+        Paint()
+          ..color = race.course.contains('芝')
+              ? const Color(0xFF9BC994)
+              : const Color(0xFFB89A6A)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = courseStrokeWidth,
+      );
+    }
 
-    final finish = _stadiumPosition(1, trackRect, 0, profile);
+    final finish = _trackPosition(1, trackRect, 0, profile);
     final normal = Offset(
       cos(finish.angle + pi / 2),
       sin(finish.angle + pi / 2),
@@ -1038,7 +1500,7 @@ class RaceTrackPainter extends CustomPainter {
         ..strokeWidth = 3,
     );
     _paintLabel(canvas, 'GOAL', finish.point + normal * 44);
-    final start = _stadiumPosition(0, trackRect, 0, profile);
+    final start = _trackPosition(0, trackRect, 0, profile);
     final startNormal = Offset(
       cos(start.angle + pi / 2),
       sin(start.angle + pi / 2),
@@ -1064,9 +1526,32 @@ class RaceTrackPainter extends CustomPainter {
     final winningTime = allFinished
         ? runners.map((runner) => runner.finishTime!).reduce(min)
         : null;
-    for (final runner in runners) {
+    for (final (runnerIndex, runner) in runners.indexed) {
+      final isLateRunner = const {'差し', '追込'}.contains(runner.horse.style);
+      final isSurging =
+          remainingMetres <= 650 &&
+          remainingMetres > 0 &&
+          isLateRunner &&
+          runner.finishTime == null;
+      final naturalLane = (runner.horse.number % 6 - 2.5) * 7;
+      final biasShift = switch (trackBias) {
+        TrackBias.flat => 0.0,
+        TrackBias.inside => -18.0,
+        TrackBias.outside => 18.0,
+      };
+      final spread = trackBias == TrackBias.flat ? 1.0 : .55;
+      final normalLaneOffset =
+          naturalLane * spread + biasShift + runner.laneOffset * 6;
+      // 発走時は全頭をスタートライン上に並べ、加速に合わせて通常の
+      // 隊列へ滑らかに収束させる。
+      final startFormation = (1 - elapsed / 1.4).clamp(0.0, 1.0);
+      final startLane = startingLaneOffset(
+        runnerIndex,
+        runners.length,
+        courseStrokeWidth,
+      );
       final laneOffset =
-          (runner.horse.number % 6 - 2.5) * 7 + runner.laneOffset * 8;
+          normalLaneOffset * (1 - startFormation) + startLane * startFormation;
       final displayProgress = winningTime == null
           ? runner.progress
           : (1 -
@@ -1075,31 +1560,67 @@ class RaceTrackPainter extends CustomPainter {
                             profile.distanceMeters)
                         .clamp(0.0, .08))
                 .clamp(0.0, 1.0);
-      final position = _stadiumPosition(
+      final position = _trackPosition(
         displayProgress,
         trackRect,
         laneOffset,
         profile,
       );
-      final scale = aerial
-          ? .74
-          : .61 + (position.point.dy / size.height) * .36;
+      final startScale = min(
+        .74,
+        max(.42, courseStrokeWidth * .72 / max(1, runners.length) / 12),
+      );
+      final scale = startScale * startFormation + .74 * (1 - startFormation);
       final phase = elapsed * 12 + runner.horse.number * .7;
-      final bobbedPoint = position.point.translate(0, sin(phase) * 2.2);
-      for (var trail = 3; trail >= 1; trail--) {
-        final trailPosition = _stadiumPosition(
-          max(0, runner.progress - trail * .0045),
+      final markerRadius = 15 * startScale;
+      final formationHeight = max(
+        0.0,
+        (courseStrokeWidth - markerRadius * 2 - 8) / .82,
+      );
+      final formationPoint = verticalStartingPosition(
+        runnerIndex,
+        runners.length,
+        start.point,
+        formationHeight,
+      );
+      final alignedPoint = Offset(
+        position.point.dx * (1 - startFormation) +
+            formationPoint.dx * startFormation,
+        position.point.dy * (1 - startFormation) +
+            formationPoint.dy * startFormation,
+      );
+      final waitingOffset =
+          (1 - elapsed / .35).clamp(0.0, 1.0) * 12 * (1 - startFormation);
+      final waitingPoint =
+          alignedPoint -
+          Offset(cos(position.angle), sin(position.angle)) * waitingOffset;
+      final bobbedPoint = waitingPoint.translate(0, sin(phase) * 2.2);
+      if (isSurging) {
+        canvas.drawCircle(
+          bobbedPoint,
+          24 * scale,
+          Paint()
+            ..color = const Color(0x4455E8FF)
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10),
+        );
+      }
+      final trailCount = isSurging ? 6 : 3;
+      for (var trail = trailCount; trail >= 1; trail--) {
+        final trailPosition = _trackPosition(
+          max(0, runner.progress - trail * (isSurging ? .0065 : .0045)),
           trackRect,
           laneOffset,
           profile,
         );
         canvas.drawCircle(
           trailPosition.point,
-          (5 - trail).toDouble(),
+          max(1, (trailCount + 2 - trail) * .9),
           Paint()
-            ..color = gateColor(
-              runner.horse.gate,
-            ).withValues(alpha: .08 * (4 - trail)),
+            ..color =
+                (isSurging
+                        ? const Color(0xFF55E8FF)
+                        : gateColor(runner.horse.gate))
+                    .withValues(alpha: .05 * (trailCount + 1 - trail)),
         );
       }
       _paintHorse(
@@ -1115,15 +1636,527 @@ class RaceTrackPainter extends CustomPainter {
         predictionMarks[runner.horse.number],
       );
     }
-    if (zoomFactor > 1) canvas.restore();
+    if (zoomScale > 1) canvas.restore();
   }
 
-  _TrackPosition _stadiumPosition(
+  void _paintZoomView(Canvas canvas, Size size, _CourseProfile profile) {
+    if (profile.isStraight) {
+      _paintLegacyZoomView(canvas, size, profile);
+      return;
+    }
+    final leaderProgress = runners.fold<double>(
+      0,
+      (value, runner) => max(value, runner.progress),
+    );
+    final remaining = (profile.distanceMeters * (1 - leaderProgress))
+        .clamp(0, profile.distanceMeters)
+        .round();
+    final courseRect = Rect.fromLTWH(0, 0, size.width, size.height);
+    canvas.drawRect(courseRect, Paint()..color = const Color(0xFF41904A));
+    _paintTurfPattern(canvas, size);
+
+    final referenceRect = Rect.fromCenter(
+      center: Offset(size.width / 2, size.height / 2),
+      width: size.width * .8,
+      height: size.height * .65,
+    );
+    final actualPosition = _trackPosition(
+      leaderProgress,
+      referenceRect,
+      0,
+      profile,
+    );
+    final isCorner = sin(actualPosition.angle).abs() > .24;
+    final localCourse = _broadcastCoursePath(size, profile, isCorner);
+    final metric = localCourse.computeMetrics().first;
+    final surfaceColor = race.course.contains('芝')
+        ? const Color(0xFFA8C86B)
+        : const Color(0xFFC5A451);
+    canvas.drawPath(
+      localCourse,
+      Paint()
+        ..color = const Color(0xFFF3F2DA)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = min(190, size.height * .46)
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+    canvas.drawPath(
+      localCourse,
+      Paint()
+        ..color = surfaceColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = min(180, size.height * .43)
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+
+    final travelled = profile.distanceMeters - remaining;
+    final leaderRatio = travelled < 150
+        ? .12 + travelled / 150 * .52
+        : remaining < 400
+        ? .64 + (400 - remaining) / 400 * .22
+        : .64;
+    if (elapsed < 2.8) {
+      _paintCourseMarker(
+        canvas,
+        metric,
+        metric.length * .18,
+        'START',
+        (1 - elapsed / 2.8).clamp(0.0, 1.0),
+      );
+    }
+    if (remaining <= 700) {
+      _paintCourseMarker(canvas, metric, metric.length * .91, 'GOAL', 1);
+    }
+
+    for (final runner in runners.reversed) {
+      final gap = leaderProgress - runner.progress;
+      final distance = broadcastPathDistance(
+        leaderRatio: leaderRatio,
+        gapFromLeader: gap,
+        pathLength: metric.length,
+        isLeftHanded: profile.isLeftHanded,
+      ).clamp(0.0, metric.length);
+      final tangent = metric.getTangentForOffset(distance);
+      if (tangent == null) continue;
+      final naturalLane = (runner.horse.number - 1) % 9 / 8 - .5;
+      final biasShift = switch (trackBias) {
+        TrackBias.flat => 0.0,
+        TrackBias.inside => -.18,
+        TrackBias.outside => .18,
+      };
+      final lane =
+          (naturalLane * .82 + biasShift) * min(130, size.height * .30);
+      final travelAngle = broadcastTravelAngle(
+        tangent.angle,
+        profile.isLeftHanded,
+      );
+      final normal = Offset(-sin(travelAngle), cos(travelAngle));
+      final point = tangent.position + normal * lane;
+      _paintBroadcastHorse(
+        canvas,
+        point,
+        travelAngle,
+        runner,
+        elapsed * 8 + runner.horse.number * .7,
+      );
+    }
+
+    _paintZoomLabel(canvas, const Offset(22, 24), remaining);
+    _paintBroadcastMiniMap(canvas, size, profile, leaderProgress);
+  }
+
+  Path _broadcastCoursePath(Size size, _CourseProfile profile, bool isCorner) {
+    final leftHanded = profile.isLeftHanded;
+    if (!isCorner) {
+      final y = size.height * .52;
+      return Path()
+        ..moveTo(leftHanded ? size.width + 70 : -70, y)
+        ..lineTo(leftHanded ? -70 : size.width + 70, y);
+    }
+    final top = size.height * .28;
+    final bottom = size.height * .72;
+    final bendX = leftHanded ? size.width * .20 : size.width * .80;
+    final outerX = leftHanded ? size.width + 90 : -90.0;
+    final radius = (bottom - top) / 2;
+    final path = Path()..moveTo(outerX, top);
+    path.lineTo(bendX, top);
+    path.arcToPoint(
+      Offset(bendX, bottom),
+      radius: Radius.circular(radius),
+      clockwise: !leftHanded,
+    );
+    path.lineTo(outerX, bottom);
+    return path;
+  }
+
+  void _paintTurfPattern(Canvas canvas, Size size) {
+    final paint = Paint()..color = const Color(0x224B6F2A);
+    for (var x = 24.0; x < size.width; x += 92) {
+      for (var y = 18.0; y < size.height; y += 78) {
+        if (((x + y) ~/ 70).isEven) {
+          canvas.drawRect(Rect.fromLTWH(x, y, 15, 15), paint);
+        }
+      }
+    }
+  }
+
+  void _paintCourseMarker(
+    Canvas canvas,
+    PathMetric metric,
+    double distance,
+    String label,
+    double opacity,
+  ) {
+    final tangent = metric.getTangentForOffset(distance);
+    if (tangent == null) return;
+    final normal = Offset(-sin(tangent.angle), cos(tangent.angle));
+    canvas.drawLine(
+      tangent.position - normal * 82,
+      tangent.position + normal * 82,
+      Paint()
+        ..color = const Color(0xFFF7F7F2).withValues(alpha: opacity)
+        ..strokeWidth = 4,
+    );
+    _paintMarkerText(
+      canvas,
+      label,
+      tangent.position + normal * 88 - const Offset(18, 0),
+      opacity,
+    );
+  }
+
+  void _paintBroadcastMiniMap(
+    Canvas canvas,
+    Size size,
+    _CourseProfile profile,
+    double progress,
+  ) {
+    final panel = Rect.fromLTWH(size.width - 190, 18, 168, 104);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(panel, const Radius.circular(12)),
+      Paint()..color = const Color(0xCC174522),
+    );
+    final miniRect = Rect.fromLTWH(panel.left + 19, panel.top + 18, 130, 60);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(miniRect, const Radius.circular(30)),
+      Paint()
+        ..color = const Color(0xFFDDE8CF)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 5,
+    );
+    final marker = _trackPosition(progress, miniRect, 0, profile).point;
+    canvas.drawCircle(marker, 6, Paint()..color = const Color(0xFFFF3B4F));
+    _paintMarkerText(
+      canvas,
+      race.course,
+      Offset(panel.left + 12, panel.bottom - 19),
+      1,
+    );
+  }
+
+  void _paintBroadcastHorse(
+    Canvas canvas,
+    Offset point,
+    double angle,
+    RunnerProgress runner,
+    double phase,
+  ) {
+    final saddle = gateColor(runner.horse.gate);
+    final horseColor = runner.horse.number.isEven
+        ? const Color(0xFF5B3925)
+        : const Color(0xFF8B5933);
+    canvas.save();
+    canvas.translate(point.dx, point.dy);
+    final pose = uprightHorsePose(angle);
+    canvas.rotate(pose.tilt);
+    if (pose.facesLeft) canvas.scale(-1, 1);
+    final stride = sin(phase) * 4.5;
+    final body = Paint()
+      ..color = horseColor
+      ..isAntiAlias = false;
+    final dark = Paint()
+      ..color = const Color(0xFF332218)
+      ..strokeWidth = 5
+      ..strokeCap = StrokeCap.square
+      ..isAntiAlias = false;
+    canvas.drawRect(const Rect.fromLTWH(-22, -9, 38, 20), body);
+    canvas.drawRect(const Rect.fromLTWH(12, -17, 11, 18), body);
+    canvas.drawRect(const Rect.fromLTWH(19, -22, 13, 12), body);
+    canvas.drawLine(Offset(-14, 9), Offset(-18 - stride, 25), dark);
+    canvas.drawLine(Offset(-4, 9), Offset(1 + stride, 24), dark);
+    canvas.drawLine(Offset(10, 8), Offset(15 - stride, 24), dark);
+    canvas.drawLine(const Offset(-21, -3), const Offset(-31, -12), dark);
+    canvas.drawRect(
+      const Rect.fromLTWH(-9, -14, 18, 15),
+      Paint()..color = saddle,
+    );
+    canvas.restore();
+
+    final badge = Rect.fromCenter(
+      center: point.translate(0, -31),
+      width: 23,
+      height: 23,
+    );
+    canvas.drawRect(badge, Paint()..color = saddle);
+    canvas.drawRect(
+      badge,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2,
+    );
+    final number = TextPainter(
+      text: TextSpan(
+        text: '${runner.horse.number}',
+        style: TextStyle(
+          color: gateTextColor(runner.horse.gate),
+          fontSize: 12,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    number.paint(
+      canvas,
+      badge.center - Offset(number.width / 2, number.height / 2),
+    );
+  }
+
+  void _paintLegacyZoomView(Canvas canvas, Size size, _CourseProfile profile) {
+    final horizontalDirection = zoomHorizontalDirection(race);
+    final courseRect = Rect.fromLTRB(
+      6,
+      size.height * .10,
+      size.width - 6,
+      size.height * .90,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(courseRect, const Radius.circular(24)),
+      Paint()..color = const Color(0xFF174B48),
+    );
+    final runningRect = courseRect.deflate(12);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(runningRect, const Radius.circular(18)),
+      Paint()
+        ..color = race.course.contains('芝')
+            ? const Color(0xFF8FC989)
+            : const Color(0xFFB89A6A),
+    );
+
+    final railPaint = Paint()
+      ..color = const Color(0xFFD9F4DF)
+      ..strokeWidth = 3;
+    canvas
+      ..drawLine(
+        Offset(runningRect.left, runningRect.top + 7),
+        Offset(runningRect.right, runningRect.top + 7),
+        railPaint,
+      )
+      ..drawLine(
+        Offset(runningRect.left, runningRect.bottom - 7),
+        Offset(runningRect.right, runningRect.bottom - 7),
+        railPaint,
+      );
+
+    final leaderProgress = runners.fold<double>(
+      0,
+      (value, runner) => max(value, runner.progress),
+    );
+    final left = runningRect.left + 55;
+    final right = runningRect.right - 70;
+    final laneTop = runningRect.top + 34;
+    final laneBottom = runningRect.bottom - 34;
+    final remaining = (profile.distanceMeters * (1 - leaderProgress))
+        .clamp(0, profile.distanceMeters)
+        .round();
+    final travelled = profile.distanceMeters - remaining;
+    final rightMovingLeaderRatio = travelled < 150
+        ? .12 + travelled / 150 * .58
+        : remaining < 400
+        ? .70 + (400 - remaining) / 400 * .25
+        : .70;
+    final rightMovingLeaderX = left + (right - left) * rightMovingLeaderRatio;
+    final leaderX = horizontalDirection > 0
+        ? rightMovingLeaderX
+        : left + right - rightMovingLeaderX;
+
+    final startOpacity = (1 - elapsed / 2.8).clamp(0.0, 1.0);
+    if (startOpacity > 0) {
+      final startX = left + (right - left) * zoomStartLineRatio(race);
+      _paintStartLine(
+        canvas,
+        Offset(startX, runningRect.center.dy),
+        runningRect.height - 54,
+        startOpacity,
+      );
+    }
+    if (remaining <= 700) {
+      _paintGoalPost(
+        canvas,
+        Offset(
+          horizontalDirection > 0 ? right + 24 : left - 24,
+          runningRect.center.dy,
+        ),
+        runningRect.height - 28,
+        horizontalDirection,
+      );
+    }
+
+    _paintZoomLabel(
+      canvas,
+      Offset(runningRect.left + 18, runningRect.top + 18),
+      remaining,
+    );
+
+    for (final runner in runners) {
+      final gapFromLeader = leaderProgress - runner.progress;
+      final naturalLane = (runner.horse.number - 1) % 9 / 8;
+      final biasPosition = switch (trackBias) {
+        TrackBias.flat => naturalLane,
+        TrackBias.inside => naturalLane * .66,
+        TrackBias.outside => .34 + naturalLane * .66,
+      };
+      final point = Offset(
+        (leaderX -
+                horizontalDirection *
+                    broadcastHorseOffset(gapFromLeader, right - left))
+            .clamp(left, right),
+        laneTop + (laneBottom - laneTop) * biasPosition,
+      );
+      final phase = elapsed * 8 + runner.horse.number * .7;
+      final isSurging =
+          remaining <= 650 &&
+          remaining > 0 &&
+          const {'差し', '追込'}.contains(runner.horse.style);
+      if (isSurging) {
+        canvas.drawLine(
+          point.translate(-horizontalDirection * 42, 0),
+          point.translate(-horizontalDirection * 12, 0),
+          Paint()
+            ..color = const Color(0xAA55E8FF)
+            ..strokeWidth = 3,
+        );
+        canvas.drawCircle(
+          point,
+          19,
+          Paint()
+            ..color = const Color(0x4455E8FF)
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
+        );
+      }
+      _paintHorse(
+        canvas,
+        point.translate(0, sin(phase) * 2.4),
+        horizontalDirection > 0 ? 0 : pi,
+        .78,
+        runner.horse.gate,
+        runner.horse.number,
+        gateColor(runner.horse.gate),
+        phase,
+        runner.horse.number == leaderNumber,
+        predictionMarks[runner.horse.number],
+      );
+    }
+  }
+
+  void _paintStartLine(
+    Canvas canvas,
+    Offset centre,
+    double height,
+    double opacity,
+  ) {
+    final top = centre.dy - height / 2;
+    final bottom = centre.dy + height / 2;
+    final paint = Paint()
+      ..color = const Color(0xFFF7F7F2).withValues(alpha: opacity)
+      ..strokeWidth = 4;
+    canvas.drawLine(Offset(centre.dx, top), Offset(centre.dx, bottom), paint);
+    _paintMarkerText(
+      canvas,
+      'START',
+      Offset(centre.dx - 18, bottom + 8),
+      opacity,
+    );
+  }
+
+  void _paintGoalPost(
+    Canvas canvas,
+    Offset centre,
+    double height,
+    double horizontalDirection,
+  ) {
+    final paint = Paint()
+      ..color = const Color(0xFFF7F7F2)
+      ..strokeWidth = 5;
+    canvas.drawLine(
+      Offset(centre.dx, centre.dy - height / 2),
+      Offset(centre.dx, centre.dy + height / 2),
+      paint,
+    );
+    final flagPaint = Paint()..color = const Color(0xFFFFD057);
+    canvas.drawPath(
+      Path()
+        ..moveTo(centre.dx, centre.dy - height / 2)
+        ..lineTo(
+          centre.dx + horizontalDirection * 28,
+          centre.dy - height / 2 + 10,
+        )
+        ..lineTo(centre.dx, centre.dy - height / 2 + 20)
+        ..close(),
+      flagPaint,
+    );
+    _paintMarkerText(
+      canvas,
+      'GOAL',
+      Offset(centre.dx - 18, centre.dy + height / 2 + 8),
+      1,
+    );
+  }
+
+  void _paintMarkerText(
+    Canvas canvas,
+    String text,
+    Offset point,
+    double opacity,
+  ) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: const Color(0xFFD7F8FF).withValues(alpha: opacity),
+          fontSize: 10,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    painter.paint(canvas, point);
+  }
+
+  void _paintZoomLabel(Canvas canvas, Offset point, int remaining) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: '追従カメラ  残り ${remaining}m',
+        style: const TextStyle(
+          color: Color(0xFFD7F8FF),
+          fontSize: 12,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final rect = Rect.fromLTWH(
+      point.dx - 8,
+      point.dy - 7,
+      painter.width + 16,
+      painter.height + 14,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(9)),
+      Paint()..color = const Color(0xCC07152F),
+    );
+    painter.paint(canvas, point);
+  }
+
+  _TrackPosition _trackPosition(
     double progress,
     Rect rect,
     double laneOffset,
     _CourseProfile profile,
   ) {
+    if (profile.isStraight) {
+      final startX = rect.left + 34;
+      final finishX = rect.right - 34;
+      return _TrackPosition(
+        Offset(
+          startX + (finishX - startX) * progress.clamp(0.0, 1.0),
+          rect.center.dy + laneOffset,
+        ),
+        0,
+      );
+    }
     final radius = rect.height / 2 + laneOffset;
     final leftCentre = Offset(rect.left + rect.height / 2, rect.center.dy);
     final rightCentre = Offset(rect.right - rect.height / 2, rect.center.dy);
@@ -1179,6 +2212,71 @@ class RaceTrackPainter extends CustomPainter {
     bool isLeader,
     PredictionMark? predictionMark,
   ) {
+    final radius = 15.0 * scale.clamp(.4, 1.15);
+    if (predictionMark != null && predictionMark != PredictionMark.none) {
+      canvas.drawCircle(
+        point,
+        radius + 5,
+        Paint()
+          ..color = predictionMarkColor(predictionMark).withValues(alpha: .8)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5,
+      );
+    }
+    if (isLeader) {
+      canvas.drawCircle(
+        point,
+        radius + 7,
+        Paint()
+          ..color = const Color(0x66FFD257)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7),
+      );
+    }
+    canvas.drawCircle(
+      point.translate(1.5, 2.5),
+      radius,
+      Paint()..color = const Color(0x55000000),
+    );
+    canvas.drawCircle(point, radius, Paint()..color = const Color(0xFFF8FAF6));
+    canvas.drawCircle(
+      point,
+      radius,
+      Paint()
+        ..color = saddleColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = gatePatternIndex(gate, number) == 1 ? 4.5 : 3,
+    );
+    final painter = TextPainter(
+      text: TextSpan(
+        text: circledHorseNumber(number),
+        style: TextStyle(
+          color: gate == 2 ? const Color(0xFF111820) : const Color(0xFF10231A),
+          fontSize: radius * .95,
+          height: 1,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    painter.paint(
+      canvas,
+      point - Offset(painter.width / 2, painter.height / 2),
+    );
+  }
+
+  // ignore: unused_element
+  void _paintHorseLegacy(
+    Canvas canvas,
+    Offset point,
+    double angle,
+    double scale,
+    int gate,
+    int number,
+    Color saddleColor,
+    double phase,
+    bool isLeader,
+    PredictionMark? predictionMark,
+  ) {
     final showPredictionMark =
         predictionMark != null &&
         predictionMark != PredictionMark.none &&
@@ -1204,10 +2302,9 @@ class RaceTrackPainter extends CustomPainter {
     }
     canvas.save();
     canvas.translate(point.dx, point.dy);
-    canvas.rotate(angle);
-    if (cos(angle) < 0) {
-      canvas.scale(1, -1);
-    }
+    final pose = uprightHorsePose(angle);
+    canvas.rotate(pose.tilt);
+    if (pose.facesLeft) canvas.scale(-1, 1);
     canvas.scale(scale);
     canvas.drawOval(
       const Rect.fromLTWH(-17, -7, 36, 17).shift(const Offset(2, 4)),
@@ -1377,6 +2474,9 @@ class _CourseProfile {
     required this.laps,
     required this.finishFraction,
     required this.distanceMeters,
+    required this.isStraight,
+    required this.straightMetres,
+    required this.circumferenceMetres,
   });
 
   final double heightRatio;
@@ -1384,28 +2484,56 @@ class _CourseProfile {
   final double laps;
   final double finishFraction;
   final int distanceMeters;
+  final bool isStraight;
+  final double straightMetres;
+  final double circumferenceMetres;
 
   factory _CourseProfile.forRace(Race race) {
     final distanceText = race.course.replaceAll(RegExp(r'[^0-9]'), '');
     final distance = int.tryParse(distanceText) ?? 2000;
-    final isTokyo = race.venue == '東京';
-    final isKyotoOuter = race.venue == '京都' && race.course.contains('外');
-    final circumference = isTokyo
-        ? 2083.1
-        : isKyotoOuter
-        ? 1894.3
-        : 1782.8;
+    final isStraight = race.course.contains('直線');
+    final isSapporo = race.venue == '札幌';
+    final isNiigata = race.venue == '新潟';
+    final isDirt = race.course.contains('ダート');
+    final fallbackCircumference = isSapporo
+        ? (isDirt ? 1487.0 : 1640.9)
+        : isNiigata
+        ? (isDirt ? 1472.5 : 2223.0)
+        : race.venue == '中京'
+        ? (isDirt ? 1530.0 : 1705.9)
+        : 2000.0;
+    final circumference = race.courseCircumference > 0
+        ? race.courseCircumference
+        : fallbackCircumference;
+    final fallbackStraight = isStraight
+        ? 1000.0
+        : isSapporo
+        ? (isDirt ? 264.3 : 266.1)
+        : isNiigata
+        ? (isDirt ? 353.9 : 658.7)
+        : race.venue == '中京'
+        ? (isDirt ? 410.7 : 412.5)
+        : 400.0;
 
     return _CourseProfile(
-      heightRatio: isTokyo
-          ? .45
-          : isKyotoOuter
-          ? .42
-          : .47,
+      heightRatio: isSapporo && isDirt
+          ? .56
+          : (isSapporo ? .62 : (isDirt ? .54 : .45)),
       isLeftHanded: race.course.contains('左'),
-      laps: distance / circumference,
-      finishFraction: .035,
+      laps: isStraight ? 1 : distance / circumference,
+      finishFraction: isSapporo && isDirt && distance == 1700
+          ? .158
+          : isSapporo && !isDirt && distance == 2000
+          ? (distance - circumference) / circumference
+          : isSapporo
+          ? .08
+          : .035,
       distanceMeters: distance,
+      isStraight: isStraight,
+      straightMetres: race.courseStraight > 0
+          ? race.courseStraight
+          : fallbackStraight,
+      circumferenceMetres: circumference,
     );
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -15,6 +17,33 @@ class DashboardScreen extends ConsumerStatefulWidget {
 
 class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   String? venue;
+  bool isRefreshing = false;
+
+  Future<void> _refreshData() async {
+    if (isRefreshing) return;
+    setState(() => isRefreshing = true);
+    try {
+      await ref.read(raceDataRepositoryProvider).refresh();
+      ref.invalidate(meetingProvider);
+      await ref.read(meetingProvider.future);
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('最新のレースデータを取得しました')));
+    } on RaceDataSourceNotConfigured {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('実データAPIが未設定です。現在はモックデータを表示しています')),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('データを更新できませんでした。再度お試しください')));
+    } finally {
+      if (mounted) setState(() => isRefreshing = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -140,32 +169,60 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         const Brand(foregroundColor: Colors.white),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          decoration: BoxDecoration(
-            color: const Color(0xB310264A),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: const Color(0xFF38E8CB)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.cloud_done_outlined,
-                size: 16,
-                color: Color(0xFF67F5D5),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Container(
+              constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width - 40,
               ),
-              const SizedBox(width: 7),
-              Text(
-                '最新データ取得済み　${data.updatedAt}',
-                style: const TextStyle(
-                  color: Color(0xFFD7F8FF),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xB310264A),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: const Color(0xFF38E8CB)),
               ),
-            ],
-          ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.cloud_done_outlined,
+                    size: 16,
+                    color: Color(0xFF67F5D5),
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      '最新データ取得済み　${data.updatedAt}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFFD7F8FF),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            FilledButton.tonalIcon(
+              onPressed: isRefreshing ? null : _refreshData,
+              icon: isRefreshing
+                  ? const SizedBox.square(
+                      dimension: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 18),
+              label: Text(isRefreshing ? '取得中…' : '最新データ取得'),
+              style: FilledButton.styleFrom(
+                foregroundColor: const Color(0xFF031426),
+                backgroundColor: const Color(0xFF67F5D5),
+              ),
+            ),
+          ],
         ),
         SizedBox(
           width: (MediaQuery.sizeOf(context).width - 40)
@@ -214,7 +271,7 @@ class _HeroRaceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final accent = _gradeColor(race.grade);
     return Container(
-      height: 286,
+      height: 340,
       decoration: BoxDecoration(
         gradient: const LinearGradient(
           colors: [Color(0xF0122854), Color(0xF0081533)],
@@ -475,7 +532,13 @@ class _CourseMiniMap extends StatelessWidget {
           ),
         ),
         Text(
-          '${race.venue} COURSE',
+          race.course.contains('直線')
+              ? '芝・直線 1,000m'
+              : race.courseCircumference > 0
+              ? race.courseDataLabel
+              : '${race.venue} COURSE',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(
             color: Color(0xFF8FEAFF),
             fontSize: 10,
@@ -495,7 +558,29 @@ class _MiniCoursePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final rect = Rect.fromLTWH(12, 10, size.width - 24, size.height - 24);
+    if (race.course.contains('直線')) {
+      final rect = Rect.fromLTWH(12, 24, size.width - 24, 34);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect.inflate(7), const Radius.circular(14)),
+        Paint()..color = const Color(0xFF193153),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(8)),
+        Paint()..color = accent,
+      );
+      _miniLabel(canvas, 'START', Offset(rect.left, rect.bottom + 8));
+      _miniLabel(canvas, 'GOAL', Offset(rect.right - 27, rect.bottom + 8));
+      return;
+    }
+    final courseWidth = race.venue == '札幌'
+        ? min(size.width - 24, (size.height - 20) * 1.65)
+        : size.width - 24;
+    final rect = Rect.fromLTWH(
+      (size.width - courseWidth) / 2,
+      10,
+      courseWidth,
+      size.height - 24,
+    );
     final track = RRect.fromRectAndRadius(
       rect,
       Radius.circular(rect.height / 2),
@@ -514,6 +599,21 @@ class _MiniCoursePainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2,
     );
+  }
+
+  void _miniLabel(Canvas canvas, String text, Offset point) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: const TextStyle(
+          color: Color(0xFFD7F8FF),
+          fontSize: 8,
+          fontWeight: FontWeight.w900,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    painter.paint(canvas, point);
   }
 
   @override
