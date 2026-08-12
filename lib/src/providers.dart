@@ -5,12 +5,66 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
+import 'package:http/http.dart' as http;
 
 import 'models.dart';
 
+const raceDataApiUrl = String.fromEnvironment('RACE_DATA_URL');
+
+class RaceDataSourceNotConfigured implements Exception {
+  const RaceDataSourceNotConfigured();
+
+  @override
+  String toString() => '実データAPIが設定されていません';
+}
+
+class RaceDataRepository {
+  RaceDataRepository({http.Client? client, String? endpoint})
+    : client = client ?? http.Client(),
+      endpoint = endpoint ?? raceDataApiUrl;
+
+  final http.Client client;
+  final String endpoint;
+  RaceMeeting? _latest;
+
+  Future<RaceMeeting> load() async {
+    if (_latest != null) return _latest!;
+    final source = await rootBundle.loadString('assets/data/races.json');
+    return RaceMeeting.fromJson(jsonDecode(source) as Map<String, dynamic>);
+  }
+
+  Future<RaceMeeting> refresh() async {
+    if (endpoint.trim().isEmpty) throw const RaceDataSourceNotConfigured();
+    final uri = Uri.parse(endpoint).replace(
+      queryParameters: {
+        ...Uri.parse(endpoint).queryParameters,
+        '_ts': DateTime.now().millisecondsSinceEpoch.toString(),
+      },
+    );
+    final response = await client.get(
+      uri,
+      headers: const {'Accept': 'application/json'},
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception('データAPI応答エラー: ${response.statusCode}');
+    }
+    _latest = RaceMeeting.fromJson(
+      jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+    );
+    return _latest!;
+  }
+
+  void dispose() => client.close();
+}
+
+final raceDataRepositoryProvider = Provider<RaceDataRepository>((ref) {
+  final repository = RaceDataRepository();
+  ref.onDispose(repository.dispose);
+  return repository;
+});
+
 final meetingProvider = FutureProvider<RaceMeeting>((ref) async {
-  final source = await rootBundle.loadString('assets/data/races.json');
-  return RaceMeeting.fromJson(jsonDecode(source) as Map<String, dynamic>);
+  return ref.watch(raceDataRepositoryProvider).load();
 });
 
 final setupProvider = ChangeNotifierProvider<SetupController>(
@@ -108,6 +162,9 @@ class RunnerProgress {
   final Horse horse;
   double progress = 0;
   double laneOffset = 0;
+  double speedNoise = 0;
+  double noiseTarget = 0;
+  double noiseChangeIn = 0;
   double? finishTime;
 }
 
@@ -191,14 +248,24 @@ class RaceController extends ChangeNotifier {
       final previousProgress = runner.progress;
       final isPredictionMode = simulationMode == SimulationMode.predictionOrder;
       final ability = runner.horse.ability / 100;
-      final styleBoost = _styleBoost(runner.horse.style, racePhase);
+      final styleBoost =
+          _styleBoost(runner.horse.style, racePhase) +
+          _courseStyleBoost(runner.horse.style);
       final conditionBoost =
           (horseConditions[runner.horse.number] ?? HorseCondition.normal)
               .speedAdjustment;
       final biasBoost = _trackBiasBoost(runner.horse.gate);
-      final noise = isPredictionMode
-          ? 0.0
-          : (_random.nextDouble() - .5) * .0028 * playbackSpeed;
+      if (!isPredictionMode) {
+        runner.noiseChangeIn -= effectiveSeconds;
+        if (runner.noiseChangeIn <= 0) {
+          runner.noiseTarget = (_random.nextDouble() - .5) * .0018;
+          runner.noiseChangeIn = .35 + _random.nextDouble() * .55;
+        }
+        final noiseBlend = 1 - exp(-effectiveSeconds * 4.2);
+        runner.speedNoise +=
+            (runner.noiseTarget - runner.speedNoise) * noiseBlend;
+      }
+      final noiseSpeed = isPredictionMode ? 0.0 : runner.speedNoise;
       final speed = isPredictionMode
           ? _predictionSpeed(
               runner,
@@ -208,7 +275,7 @@ class RaceController extends ChangeNotifier {
           : .038 + ability * .008 + styleBoost + conditionBoost + biasBoost;
       runner.progress = min(
         1,
-        runner.progress + effectiveSeconds * speed + noise,
+        runner.progress + effectiveSeconds * (speed + noiseSpeed),
       );
       if (previousProgress < 1 && runner.progress >= 1) {
         final progressIncrement = runner.progress - previousProgress;
@@ -269,24 +336,35 @@ class RaceController extends ChangeNotifier {
     final isFrontRunner = const {'逃げ', '先行'}.contains(style);
     final isCloser = const {'差し', '追込'}.contains(style);
     final paceAdjustment = switch (pace) {
-      RacePace.high => isCloser ? .001 : (isFrontRunner ? -.001 : 0),
+      RacePace.high => isCloser ? .0025 : (isFrontRunner ? -.002 : 0),
       RacePace.middle => 0.0,
-      RacePace.slow => isFrontRunner ? .001 : (isCloser ? -.001 : 0),
+      RacePace.slow => isFrontRunner ? .002 : (isCloser ? -.002 : 0),
     };
     if (style == '逃げ') {
-      return (racePhase < .58 ? .012 : -.010) + paceAdjustment;
+      return (racePhase < .58 ? .010 : -.006) + paceAdjustment;
     }
     if (style == '先行') {
-      return (racePhase < .66 ? .006 : -.004) + paceAdjustment;
+      return (racePhase < .66 ? .005 : -.0025) + paceAdjustment;
     }
     if (style == '差し') {
-      if (racePhase < .52) return -.006 + paceAdjustment;
-      return (racePhase < .70 ? .002 : .016) + paceAdjustment;
+      if (racePhase < .52) return -.0045 + paceAdjustment;
+      return (racePhase < .70 ? .0015 : .012) + paceAdjustment;
     }
     if (style == '追込') {
-      return (racePhase < .64 ? -.010 : .024) + paceAdjustment;
+      return (racePhase < .64 ? -.008 : .016) + paceAdjustment;
     }
     return (racePhase < .65 ? .001 : .006) + paceAdjustment;
+  }
+
+  double _courseStyleBoost(String style) {
+    final isSapporoDirt1700 =
+        race.venue == '札幌' &&
+        race.course.contains('ダート') &&
+        distanceMeters == 1700;
+    if (!isSapporoDirt1700) return 0;
+    if (const {'逃げ', '先行'}.contains(style)) return .0006;
+    if (const {'差し', '追込'}.contains(style)) return -.0003;
+    return 0;
   }
 
   double _trackBiasBoost(int gate) {

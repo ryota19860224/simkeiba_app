@@ -35,6 +35,12 @@ class Race {
     required this.horses,
     this.courseRecordHorse = 'コースレコード未登録',
     this.courseRecordTime = '--',
+    this.entryOrderProvisional = false,
+    this.courseCircumference = 0,
+    this.courseStraight = 0,
+    this.courseWidth = '--',
+    this.courseElevation = 0,
+    this.startToFirstCorner = 0,
   });
 
   final String id;
@@ -49,6 +55,26 @@ class Race {
   final List<Horse> horses;
   final String courseRecordHorse;
   final String courseRecordTime;
+  final bool entryOrderProvisional;
+  final double courseCircumference;
+  final double courseStraight;
+  final String courseWidth;
+  final double courseElevation;
+  final double startToFirstCorner;
+
+  String get courseDataLabel {
+    final direction = course.contains('左') ? '左回り' : '右回り';
+    final values = <String>[
+      direction,
+      if (courseCircumference > 0)
+        '1周 ${courseCircumference.toStringAsFixed(courseCircumference % 1 == 0 ? 0 : 1)}m',
+      if (courseStraight > 0) '直線 ${courseStraight.toStringAsFixed(1)}m',
+      if (courseElevation > 0) '高低差 ${courseElevation.toStringAsFixed(1)}m',
+      if (startToFirstCorner > 0)
+        '1角まで 約${startToFirstCorner.toStringAsFixed(0)}m',
+    ];
+    return values.join('・');
+  }
 
   bool get isGradedRace => const {'G1', 'G2', 'G3'}.contains(grade);
   String get displayName => isGradedRace ? '$name（$grade）' : name;
@@ -71,6 +97,12 @@ class Race {
         .toList(),
     courseRecordHorse: json['courseRecordHorse'] as String? ?? 'コースレコード未登録',
     courseRecordTime: json['courseRecordTime'] as String? ?? '--',
+    entryOrderProvisional: json['entryOrderProvisional'] as bool? ?? false,
+    courseCircumference: (json['courseCircumference'] as num?)?.toDouble() ?? 0,
+    courseStraight: (json['courseStraight'] as num?)?.toDouble() ?? 0,
+    courseWidth: json['courseWidth'] as String? ?? '--',
+    courseElevation: (json['courseElevation'] as num?)?.toDouble() ?? 0,
+    startToFirstCorner: (json['startToFirstCorner'] as num?)?.toDouble() ?? 0,
   );
 }
 
@@ -106,6 +138,8 @@ class Horse {
   final JockeyGender jockeyGender;
   final HorseCondition condition;
   final bool isWithdrawn;
+
+  String get oddsLabel => odds > 0 ? odds.toStringAsFixed(1) : '--';
 
   factory Horse.fromJson(Map<String, dynamic> json) => Horse(
     gate: json['gate'] as int,

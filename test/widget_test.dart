@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +11,159 @@ import 'package:simkeiba_app/src/screens/setup_screen.dart';
 import 'package:simkeiba_app/src/widgets/common.dart';
 
 void main() {
+  test('視点1と視点2は同じコース投影を使用する', () {
+    expect(usesLegacyBroadcastProjection(true), isFalse);
+    expect(usesLegacyBroadcastProjection(false), isFalse);
+    expect(raceViewScale(true), 1);
+    expect(raceViewScale(false), greaterThanOrEqualTo(2.2));
+  });
+
+  test('視点1はスタート表示消失後からゆっくりズームする', () {
+    expect(animatedRaceViewScale(false, 0), 1);
+    expect(animatedRaceViewScale(false, 2.5), 1);
+    expect(animatedRaceViewScale(false, 4.5), inExclusiveRange(1, 2.3));
+    expect(animatedRaceViewScale(false, 6.5), closeTo(2.3, .001));
+    expect(animatedRaceViewScale(true, 10), 1);
+  });
+
+  test('レース中の馬は18頭まで丸数字で表示する', () {
+    expect(circledHorseNumber(1), '①');
+    expect(circledHorseNumber(9), '⑨');
+    expect(circledHorseNumber(18), '⑱');
+  });
+
+  test('18頭がスタート地点で縦一列に等間隔で並ぶ', () {
+    final positions = List.generate(
+      18,
+      (index) =>
+          verticalStartingPosition(index, 18, const Offset(240, 180), 180),
+    );
+    final gaps = [
+      for (var index = 1; index < positions.length; index++)
+        positions[index].dy - positions[index - 1].dy,
+    ];
+
+    expect(positions.map((position) => position.dx).toSet(), {240});
+    expect(positions.map((position) => position.dy).toSet(), hasLength(18));
+    expect(gaps.every((gap) => (gap - gaps.first).abs() < .001), isTrue);
+  });
+
+  test('スタート整列は馬番アイコンを含めてコース幅内に収まる', () {
+    const courseWidth = 150.0;
+    const markerRadius = 8.4;
+    final formationHeight = (courseWidth - markerRadius * 2 - 8) / .82;
+    final positions = List.generate(
+      18,
+      (index) =>
+          verticalStartingPosition(index, 18, Offset.zero, formationHeight),
+    );
+    final top = positions.first.dy - markerRadius;
+    final bottom = positions.last.dy + markerRadius;
+
+    expect(top, greaterThanOrEqualTo(-courseWidth / 2));
+    expect(bottom, lessThanOrEqualTo(courseWidth / 2));
+  });
+
+  test('視点1の馬群は放送画面相当の密度に収まる', () {
+    expect(broadcastHorseOffset(.07, 1000), lessThanOrEqualTo(180));
+    expect(broadcastHorseOffset(.14, 1000), lessThanOrEqualTo(360));
+  });
+
+  test('視点1は左回りコースを視点2と同じ方向へ進む', () {
+    final rightLeader = broadcastPathDistance(
+      leaderRatio: .6,
+      gapFromLeader: 0,
+      pathLength: 1000,
+      isLeftHanded: false,
+    );
+    final rightFollower = broadcastPathDistance(
+      leaderRatio: .6,
+      gapFromLeader: .03,
+      pathLength: 1000,
+      isLeftHanded: false,
+    );
+    final leftLeader = broadcastPathDistance(
+      leaderRatio: .6,
+      gapFromLeader: 0,
+      pathLength: 1000,
+      isLeftHanded: true,
+    );
+    final leftFollower = broadcastPathDistance(
+      leaderRatio: .6,
+      gapFromLeader: .03,
+      pathLength: 1000,
+      isLeftHanded: true,
+    );
+
+    expect(rightFollower, lessThan(rightLeader));
+    expect(leftFollower, greaterThan(leftLeader));
+    expect(broadcastTravelAngle(0, true), closeTo(pi, .001));
+  });
+
+  test('馬は進行方向を向き、コーナーでも上下反転しない', () {
+    final right = uprightHorsePose(0);
+    final left = uprightHorsePose(pi);
+    final upperLeftCorner = uprightHorsePose(-pi * .75);
+    final lowerRightCorner = uprightHorsePose(pi * .35);
+
+    expect(right.facesLeft, isFalse);
+    expect(right.tilt, closeTo(0, .001));
+    expect(left.facesLeft, isTrue);
+    expect(left.tilt.abs(), lessThanOrEqualTo(.38));
+    expect(upperLeftCorner.facesLeft, isTrue);
+    expect(upperLeftCorner.tilt.abs(), lessThanOrEqualTo(.38));
+    expect(lowerRightCorner.facesLeft, isFalse);
+    expect(lowerRightCorner.tilt.abs(), lessThanOrEqualTo(.38));
+  });
+
+  test('ズーム視点は右回りなら右、左回りなら左へ進む', () {
+    const baseHorse = Horse(
+      gate: 1,
+      number: 1,
+      name: '方向テスト馬',
+      sexAge: '牡3',
+      jockey: 'テスト騎手',
+      odds: 2,
+      style: '先行',
+      ability: 90,
+    );
+    const rightRace = Race(
+      id: 'right-course',
+      venue: '札幌',
+      number: 11,
+      grade: 'G3',
+      name: '右回り',
+      course: 'ダート 1,700m（右）',
+      starters: 1,
+      startTime: '15:25',
+      weather: '晴',
+      horses: [baseHorse],
+    );
+    const leftRace = Race(
+      id: 'left-course',
+      venue: '新潟',
+      number: 7,
+      grade: 'G3',
+      name: '左回り',
+      course: 'ダート 1,800m（左）',
+      starters: 1,
+      startTime: '15:35',
+      weather: '晴',
+      horses: [baseHorse],
+    );
+
+    expect(zoomHorizontalDirection(rightRace), 1);
+    expect(zoomHorizontalDirection(leftRace), -1);
+    expect(
+      zoomWaitingHorseRatio(rightRace),
+      lessThan(zoomStartLineRatio(rightRace)),
+    );
+    expect(
+      zoomWaitingHorseRatio(leftRace),
+      greaterThan(zoomStartLineRatio(leftRace)),
+    );
+  });
+
   test('枠色と同枠内の識別パターンがJRA準拠になる', () {
     expect(gateColor(1), const Color(0xFFF7F7F7));
     expect(gateColor(2), const Color(0xFF24272B));
@@ -30,6 +185,106 @@ void main() {
       1,
       2,
     ]);
+  });
+
+  test('札幌D1700はスタートとゴールが正面直線上に配置される', () {
+    const race = Race(
+      id: 'sapporo-d1700-layout',
+      venue: '札幌',
+      number: 11,
+      grade: 'G3',
+      name: 'エルムステークス',
+      course: 'ダート 1,700m（右）',
+      starters: 1,
+      startTime: '15:25',
+      weather: '晴',
+      courseCircumference: 1487,
+      courseStraight: 264.3,
+      horses: [
+        Horse(
+          gate: 1,
+          number: 1,
+          name: '配置テスト馬',
+          sexAge: '牡3',
+          jockey: 'テスト騎手',
+          odds: 2,
+          style: '先行',
+          ability: 90,
+        ),
+      ],
+    );
+    final markers = courseMarkerFractions(race);
+
+    expect(markers.start, inInclusiveRange(0, .04));
+    expect(markers.finish, inInclusiveRange(.12, .17));
+    expect(markers.start, lessThan(markers.finish));
+  });
+
+  test('札幌芝2000は正面直線右端から発走し中央寄りでゴールする', () {
+    const race = Race(
+      id: 'sapporo-turf-2000',
+      venue: '札幌',
+      number: 11,
+      grade: 'G2',
+      name: '札幌記念',
+      course: '芝 2,000m（右・A）',
+      starters: 16,
+      startTime: '15:45',
+      weather: '未発表',
+      horses: [],
+      courseCircumference: 1640.9,
+    );
+
+    final markers = courseMarkerFractions(race);
+    expect(markers.start, closeTo(0, .015));
+    expect(markers.finish, closeTo(359.1 / 1640.9, .015));
+  });
+
+  test('札幌D1700は同能力なら追込一辺倒にならず逃げ先行が優位', () {
+    const race = Race(
+      id: 'sapporo-front-advantage',
+      venue: '札幌',
+      number: 11,
+      grade: 'G3',
+      name: '脚質バランステスト',
+      course: 'ダート 1,700m（右）',
+      starters: 2,
+      startTime: '15:25',
+      weather: '晴',
+      horses: [
+        Horse(
+          gate: 1,
+          number: 1,
+          name: '逃げ馬',
+          sexAge: '牡4',
+          jockey: '騎手A',
+          odds: 2,
+          style: '逃げ',
+          ability: 88,
+        ),
+        Horse(
+          gate: 8,
+          number: 2,
+          name: '追込馬',
+          sexAge: '牡4',
+          jockey: '騎手B',
+          odds: 2,
+          style: '追込',
+          ability: 88,
+        ),
+      ],
+    );
+    final controller = RaceController(
+      race,
+      TrackCondition.firm,
+      RacePace.middle,
+    )..start();
+    while (!controller.isFinished) {
+      controller.tick(.05);
+    }
+
+    expect(controller.ranking.first.horse.style, '逃げ');
+    controller.dispose();
   });
 
   test('standard mode gives a closer a visible late run', () {
@@ -151,26 +406,82 @@ void main() {
     await tester.pumpWidget(const ProviderScope(child: SimKeibaApp()));
     await tester.pumpAndSettle();
     expect(find.text('競馬シュミレータR'), findsOneWidget);
-    expect(find.text('東京'), findsOneWidget);
-    expect(find.text('京都'), findsOneWidget);
     expect(find.text('新潟'), findsOneWidget);
-    expect(find.textContaining('全12レース'), findsOneWidget);
+    expect(find.text('札幌'), findsOneWidget);
+    expect(find.text('中京'), findsOneWidget);
+    expect(find.textContaining('全1レース'), findsOneWidget);
     expect(find.text('MAIN RACE'), findsOneWidget);
     expect(find.text('データ解析準備完了'), findsNothing);
-    expect(find.text('東京優駿'), findsOneWidget);
-    expect(find.textContaining('17頭'), findsOneWidget);
-    await tester.tap(find.text('東京優駿'));
+    expect(find.text('札幌記念'), findsOneWidget);
+    expect(find.textContaining('16頭'), findsOneWidget);
+    await tester.tap(find.text('札幌記念'));
     await tester.pumpAndSettle();
-    expect(find.text('出走取消'), findsOneWidget);
-    expect(find.text('東京優駿（G1）'), findsOneWidget);
+    expect(find.text('札幌記念（G2）'), findsOneWidget);
     expect(find.text('COURSE RECORD'), findsOneWidget);
-    expect(find.text('アーモンドアイ'), findsOneWidget);
-    expect(find.text('2:20.6'), findsOneWidget);
+    expect(find.text('タスカータソルテ'), findsOneWidget);
+    expect(find.text('1:58.6'), findsOneWidget);
+    expect(find.text('アドマイヤテラ'), findsOneWidget);
+    expect(find.textContaining('出走馬・枠順・馬番・オッズはモック表示'), findsOneWidget);
+    expect(find.textContaining('直線 266.1m'), findsOneWidget);
+    expect(find.text('条件設定'), findsOneWidget);
+    await tester.tap(find.text('条件設定'));
+    await tester.pumpAndSettle();
     expect(find.text('トラックバイアス'), findsOneWidget);
     expect(find.text('稍重'), findsOneWidget);
     expect(find.text('調子 普通'), findsWidgets);
     expect(find.text('全頭の調子をランダム設定'), findsOneWidget);
     expect(find.text('全頭を普通に戻す'), findsOneWidget);
+  });
+
+  testWidgets('スマホ幅で出馬表とレース画面が収まる', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const race = Race(
+      id: 'mobile-layout',
+      venue: '中京',
+      number: 7,
+      grade: 'G3',
+      name: 'CBC賞',
+      course: '芝 1,200m（左）',
+      starters: 1,
+      startTime: '15:45',
+      weather: '晴・良',
+      horses: [
+        Horse(
+          gate: 1,
+          number: 1,
+          name: 'スマホ表示確認馬',
+          sexAge: '牡4',
+          jockey: '確認 騎手',
+          odds: 3.2,
+          style: '先行',
+          ability: 90,
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(home: SetupScreen(race: race)),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.text('3Dレースを発走する'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('3Dレースを発走する'));
+    await tester.tap(find.text('3Dレースを発走する'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(find.byType(RaceScreen), findsOneWidget);
+    expect(find.text('視点1 ズーム'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is CustomPaint && widget.painter is CourseProgressPainter,
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('予想印モードは全種類未入力なら遷移せずエラーを表示する', (tester) async {
@@ -202,9 +513,13 @@ void main() {
       ),
     );
 
+    await tester.tap(find.text('条件設定'));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('予想印'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('予想印'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.close));
     await tester.pumpAndSettle();
     await tester.tap(find.text('3Dレースを発走する'));
     await tester.pump();
@@ -336,15 +651,20 @@ void main() {
     expect(find.text('レース開始'), findsOneWidget);
     expect(find.text('条件設定に戻る'), findsOneWidget);
     expect(find.text('LIVE 上位3頭'), findsOneWidget);
+    expect(find.text('馬場 良'), findsOneWidget);
+    expect(find.text('ペース ミドル'), findsOneWidget);
+    expect(find.text('バイアス フラット'), findsOneWidget);
+    expect(find.text('着順 通常'), findsOneWidget);
+    expect(find.text('展開 再現'), findsOneWidget);
     expect(find.text('◎'), findsOneWidget);
     expect(find.text('進行 0m / 2400m'), findsOneWidget);
     expect(find.text('残り 2400m'), findsOneWidget);
-    expect(find.text('視点1'), findsOneWidget);
-    expect(find.text('視点切替：視点1'), findsOneWidget);
-    await tester.tap(find.text('視点切替：視点1'));
+    expect(find.text('視点1 ズーム'), findsOneWidget);
+    expect(find.text('全体視点に切替'), findsOneWidget);
+    await tester.tap(find.text('全体視点に切替'));
     await tester.pump();
-    expect(find.text('視点切替：視点2'), findsOneWidget);
-    await tester.tap(find.text('視点切替：視点2'));
+    expect(find.text('ズーム視点に切替'), findsOneWidget);
+    await tester.tap(find.text('ズーム視点に切替'));
     await tester.pump();
     expect(find.text('0:00.0'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 500));
@@ -354,10 +674,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.text('0:00.0'), findsNothing);
     expect(find.textContaining('残り '), findsOneWidget);
-    await tester.tap(find.text('視点1'));
+    await tester.tap(find.text('視点1 ズーム'));
     await tester.pump();
-    expect(find.text('視点2'), findsOneWidget);
-    await tester.tap(find.text('視点2'));
+    expect(find.text('視点2 全体'), findsOneWidget);
+    await tester.tap(find.text('視点2 全体'));
     await tester.pump();
 
     expect(find.text('1×'), findsOneWidget);
@@ -369,7 +689,13 @@ void main() {
 
     expect(find.text('2×'), findsOneWidget);
 
-    await tester.pump(const Duration(seconds: 20));
+    final dynamic raceState = tester.state(find.byType(RaceScreen));
+    final RaceController resultController =
+        raceState.controller as RaceController;
+    while (!resultController.isFinished) {
+      resultController.tick(.05);
+    }
+    await tester.pump();
     expect(find.text('テストレース（G1） レース結果'), findsOneWidget);
     expect(find.textContaining('1番人気'), findsOneWidget);
     expect(find.textContaining('単勝 2.5倍'), findsOneWidget);
@@ -388,6 +714,108 @@ void main() {
       (winnerImage.image as AssetImage).assetName,
       'assets/images/No1_woman.jpg',
     );
+  });
+
+  testWidgets('全頭完走後にフィニッシュ演出から結果へ安全に遷移する', (tester) async {
+    final horses = List.generate(
+      18,
+      (index) => Horse(
+        gate: (index ~/ 2 + 1).clamp(1, 8),
+        number: index + 1,
+        name: '完走テスト馬${index + 1}',
+        sexAge: '牡3',
+        jockey: '騎手${index + 1}',
+        odds: 2 + index.toDouble(),
+        style: index % 4 == 0 ? '追込' : '先行',
+        ability: 90 - index,
+      ),
+    );
+    final race = Race(
+      id: 'finish-view-test',
+      venue: '東京',
+      number: 11,
+      grade: 'G1',
+      name: '完走表示テスト',
+      course: '芝 2,400m',
+      starters: 18,
+      startTime: '15:40',
+      weather: '晴',
+      horses: horses,
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: RaceScreen(
+            race: race,
+            condition: TrackCondition.firm,
+            pace: RacePace.middle,
+          ),
+        ),
+      ),
+    );
+    final dynamic state = tester.state(find.byType(RaceScreen));
+    final RaceController raceController = state.controller as RaceController;
+    raceController.start();
+    while (!raceController.isFinished) {
+      raceController.tick(.05);
+    }
+    await tester.pump();
+    expect(find.text('FINISH!'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(find.textContaining('レース結果'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('再生中は16msごとの描画フレームで馬の位置が更新される', (tester) async {
+    const race = Race(
+      id: 'smooth-motion-test',
+      venue: '東京',
+      number: 11,
+      grade: 'G1',
+      name: '滑らかさテスト',
+      course: '芝 2,000m',
+      starters: 1,
+      startTime: '15:40',
+      weather: '晴',
+      horses: [
+        Horse(
+          gate: 1,
+          number: 1,
+          name: 'テストホース',
+          sexAge: '牡3',
+          jockey: 'テスト騎手',
+          odds: 2,
+          style: '先行',
+          ability: 90,
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(
+          home: RaceScreen(
+            race: race,
+            condition: TrackCondition.firm,
+            pace: RacePace.middle,
+          ),
+        ),
+      ),
+    );
+    final dynamic state = tester.state(find.byType(RaceScreen));
+    final RaceController raceController = state.controller as RaceController;
+    raceController.start();
+    final before = raceController.runners.first.progress;
+    await tester.pump(const Duration(milliseconds: 16));
+    final firstFrame = raceController.runners.first.progress;
+    await tester.pump(const Duration(milliseconds: 16));
+    final secondFrame = raceController.runners.first.progress;
+
+    expect(firstFrame, greaterThan(before));
+    expect(secondFrame, greaterThan(firstFrame));
   });
 
   test('予想印モードは印の優先順でゴールする', () {

@@ -5,6 +5,7 @@ import '../app.dart';
 import '../models.dart';
 import '../providers.dart';
 import '../widgets/common.dart';
+import 'bet_screen.dart';
 import 'race_screen.dart';
 
 class SetupScreen extends ConsumerWidget {
@@ -25,28 +26,61 @@ class SetupScreen extends ConsumerWidget {
         color: const Color(0xF207102B),
         child: SafeArea(
           minimum: const EdgeInsets.all(16),
-          child: FilledButton.icon(
-            icon: const Icon(Icons.play_arrow_rounded),
-            label: const Text('3Dレースを発走する'),
-            onPressed: () {
-              if (setup.simulationMode == SimulationMode.predictionOrder &&
-                  !setup.hasAllPredictionMarks(race.activeHorses)) {
-                _showPredictionMarkError(context);
-                return;
-              }
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => RaceScreen(
-                    race: race,
-                    condition: setup.condition,
-                    pace: setup.pace,
-                    trackBias: setup.trackBias,
-                    simulationMode: setup.simulationMode,
-                    randomness: setup.randomness,
-                    predictionMarks: Map.unmodifiable(setup.predictionMarks),
-                    horseConditions: Map.unmodifiable(setup.horseConditions),
-                  ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final mobile = constraints.maxWidth < 560;
+              final betButton = OutlinedButton.icon(
+                icon: const Icon(Icons.confirmation_number_outlined),
+                label: const Text('馬券を選ぶ'),
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => BetScreen(race: race)),
                 ),
+              );
+              final raceButton = FilledButton.icon(
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: const Text('3Dレースを発走する'),
+                onPressed: () {
+                  if (setup.simulationMode == SimulationMode.predictionOrder &&
+                      !setup.hasAllPredictionMarks(race.activeHorses)) {
+                    _showPredictionMarkError(context);
+                    return;
+                  }
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => RaceScreen(
+                        race: race,
+                        condition: setup.condition,
+                        pace: setup.pace,
+                        trackBias: setup.trackBias,
+                        simulationMode: setup.simulationMode,
+                        randomness: setup.randomness,
+                        predictionMarks: Map.unmodifiable(
+                          setup.predictionMarks,
+                        ),
+                        horseConditions: Map.unmodifiable(
+                          setup.horseConditions,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+              if (mobile) {
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(width: double.infinity, child: raceButton),
+                    const SizedBox(height: 8),
+                    SizedBox(width: double.infinity, child: betButton),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: betButton),
+                  const SizedBox(width: 12),
+                  Expanded(flex: 2, child: raceButton),
+                ],
               );
             },
           ),
@@ -74,22 +108,78 @@ class SetupScreen extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _RaceHeader(race: race, wide: wide),
-                        const SizedBox(height: 22),
-                        if (wide)
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                        _RaceHeader(race: race, wide: false),
+                        if (race.courseCircumference > 0) ...[
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
                             children: [
-                              Expanded(flex: 3, child: table),
-                              const SizedBox(width: 16),
-                              SizedBox(width: 320, child: settings),
+                              _CourseDatum(
+                                icon: Icons.sync,
+                                label: race.courseDataLabel,
+                              ),
+                              _CourseDatum(
+                                icon: Icons.swap_horiz,
+                                label: '幅員 ${race.courseWidth}',
+                              ),
                             ],
-                          )
-                        else ...[
-                          settings,
-                          const SizedBox(height: 16),
-                          table,
+                          ),
                         ],
+                        if (race.entryOrderProvisional) ...[
+                          const SizedBox(height: 12),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC3A2A12),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: const Color(0xFFFFC857),
+                              ),
+                            ),
+                            child: const Row(
+                              children: [
+                                Icon(
+                                  Icons.info_outline,
+                                  color: Color(0xFFFFD676),
+                                  size: 18,
+                                ),
+                                SizedBox(width: 9),
+                                Expanded(
+                                  child: Text(
+                                    '出馬表確定前のため、出走馬・枠順・馬番・オッズはモック表示です',
+                                    style: TextStyle(
+                                      color: Color(0xFFFFE7A8),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 14),
+                        SizedBox(
+                          width: wide ? 280 : double.infinity,
+                          child: FilledButton.tonalIcon(
+                            onPressed: () =>
+                                _showConditionSettings(context, settings),
+                            icon: const Icon(Icons.tune_rounded),
+                            label: const Text('条件設定'),
+                            style: FilledButton.styleFrom(
+                              foregroundColor: const Color(0xFF031426),
+                              backgroundColor: const Color(0xFF67F5D5),
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        table,
                       ],
                     ),
                   ),
@@ -101,6 +191,107 @@ class SetupScreen extends ConsumerWidget {
       ),
     );
   }
+}
+
+Future<void> _showConditionSettings(BuildContext context, Widget settings) =>
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) => FractionallySizedBox(
+        heightFactor: .9,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
+          decoration: const BoxDecoration(
+            color: Color(0xFF07102B),
+            borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+            border: Border(top: BorderSide(color: Color(0xFF18CFEA))),
+          ),
+          child: Column(
+            children: [
+              Container(
+                width: 44,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF668A9C),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const SizedBox(width: 48),
+                  const Expanded(
+                    child: Text(
+                      '条件設定',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 520),
+                      child: settings,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+class _CourseDatum extends StatelessWidget {
+  const _CourseDatum({required this.icon, required this.label});
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    constraints: BoxConstraints(
+      maxWidth: MediaQuery.sizeOf(context).width - 32,
+    ),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    decoration: BoxDecoration(
+      color: const Color(0xAA10264A),
+      borderRadius: BorderRadius.circular(999),
+      border: Border.all(color: const Color(0x6655E8FF)),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 14, color: const Color(0xFF55E8FF)),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Color(0xFFD7F8FF),
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 Future<void> _showPredictionMarkError(BuildContext context) => showDialog<void>(
@@ -469,7 +660,12 @@ class _HorseRow extends StatelessWidget {
   final SetupController setup;
 
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) =>
+        constraints.maxWidth < 600 ? _mobileRow() : _desktopRow(),
+  );
+
+  Widget _desktopRow() => Container(
     margin: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
     decoration: BoxDecoration(
@@ -656,13 +852,145 @@ class _HorseRow extends StatelessWidget {
             ],
           ),
           child: Text(
-            horse.odds.toStringAsFixed(1),
+            horse.oddsLabel,
             textAlign: TextAlign.center,
             style: const TextStyle(
               color: Color(0xFFFFD676),
               fontWeight: FontWeight.w900,
             ),
           ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _mobileRow() => Container(
+    margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+    padding: const EdgeInsets.fromLTRB(9, 9, 10, 10),
+    decoration: BoxDecoration(
+      gradient: LinearGradient(
+        colors: horse.isWithdrawn
+            ? const [Color(0xCC343B47), Color(0xCC1B2029)]
+            : horse.number.isEven
+            ? const [Color(0xCC102550), Color(0xCC08162F)]
+            : const [Color(0xCC171746), Color(0xCC09162F)],
+      ),
+      borderRadius: BorderRadius.circular(13),
+      border: Border.all(
+        color: horse.number.isEven
+            ? const Color(0xAA18CFEA)
+            : const Color(0x999C4DFF),
+      ),
+    ),
+    child: Column(
+      children: [
+        Row(
+          children: [
+            _PredictionMarkButton(
+              selected: setup.predictionMarks[horse.number],
+              onSelected: (mark) {
+                if (!horse.isWithdrawn) {
+                  setup.setPredictionMark(horse.number, mark);
+                }
+              },
+            ),
+            const SizedBox(width: 7),
+            GateNumberBadge(
+              gate: horse.gate,
+              number: horse.number,
+              width: 34,
+              height: 40,
+              fontSize: 13,
+              borderRadius: 9,
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    horse.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                  Text(
+                    '${horse.sexAge}　${horse.style}　${horse.jockey}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFFB9D6E5),
+                      fontSize: 10,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 7),
+            Container(
+              width: 52,
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF3A2A0C),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: const Color(0xFFFFC857)),
+              ),
+              child: Text(
+                horse.oddsLabel,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Color(0xFFFFD676),
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 7),
+        Row(
+          children: [
+            _HorseConditionButton(
+              condition: setup.horseCondition(horse.number),
+              onSelected: (condition) {
+                if (!horse.isWithdrawn) {
+                  setup.setHorseCondition(horse.number, condition);
+                }
+              },
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: const Color(0x3329E6C1),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                horse.affiliation,
+                style: const TextStyle(
+                  color: Color(0xFF67F5D5),
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+            const SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                '調 ${horse.trainer}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Color(0xFF9BBED0), fontSize: 10),
+              ),
+            ),
+            Text(
+              '${horse.weight.toStringAsFixed(1)}kg',
+              style: const TextStyle(color: Color(0xFF9BBED0), fontSize: 10),
+            ),
+          ],
         ),
       ],
     ),
